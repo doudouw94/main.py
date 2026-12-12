@@ -29,6 +29,11 @@ STATUTS = {
     "late": ("⏰", "En retard"),
     "absent": ("❌", "Absent"),
 }
+# Tableau récolte / labo : clé -> (nom affiché, emoji). Tu peux ajouter une activité ici (5 maximum).
+ACTIVITES = {
+    "recolte": ("Récolte", "🌿"),
+    "labo": ("Laboratoire", "🧪"),
+}
 
 
 # ==================== BOT ====================
@@ -36,6 +41,7 @@ class PresenceBot(commands.Bot):
     async def setup_hook(self):
         # Boutons permanents : ils marchent encore après un redémarrage Railway
         self.add_view(PresenceView())
+        self.add_view(ActivitesView())
         # Clic droit sur un joueur > Applications > Warn / Voir les warns
         self.tree.add_command(menu_warn)
         self.tree.add_command(menu_voir_warns)
@@ -124,6 +130,23 @@ def migrate_database():
                 moderator_id BIGINT NOT NULL,
                 reason TEXT NOT NULL,
                 warned_at TIMESTAMP DEFAULT NOW()
+            )""")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS activite_presences (
+                day DATE NOT NULL,
+                user_id BIGINT NOT NULL,
+                activite TEXT NOT NULL,
+                pointe_par BIGINT,
+                pointe_a TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (day, user_id, activite)
+            )""")
+        # valide_par vide = en attente de validation
+        c.execute("ALTER TABLE activite_presences ADD COLUMN IF NOT EXISTS valide_par BIGINT")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS activite_messages (
+                day DATE PRIMARY KEY,
+                channel_id BIGINT NOT NULL,
+                message_id BIGINT NOT NULL
             )""")
     print("✅ Base de données prête !")
 
@@ -250,6 +273,7 @@ async def sync_members():
                     changed = True
     if changed:
         await refresh_tableau(today())
+        await refresh_activites(today())
 
 
 @bot.event
@@ -470,6 +494,455 @@ class PresenceView(discord.ui.View):
             except discord.HTTPException:
                 pass
         await interaction.followup.send(f"✅ Rappel envoyé à **{sent}** membre(s).", ephemeral=True)
+
+
+# ==================== RÉCOLTE / LABORATOIRE ====================
+# Un tableau par jour : le joueur clique sur l'activité où il est présent (⏳), puis un valideur confirme (✅).
+# Les valideurs (rôles ou personnes) se choisissent avec p!setvalideurs.
+
+def is_valideur(member):
+    """Valideur = admin, ou choisi avec p!setvalideurs (directement ou par un de ses rôles)."""
+    if not isinstance(member, discord.Member):
+        return False
+    if member.guild_permissions.administrator or member.id in ids_config("valideur_user_ids"):
+        return True
+    ids = ids_config("valideur_role_ids")
+    return any(r.id in ids for r in member.roles)
+
+
+def get_activites(day):
+    """(membre, activité) -> (heure de pointage, validé ?), pour un jour."""
+    with db() as c:
+        c.execute("SELECT user_id, activite, pointe_a, valide_par FROM activite_presences WHERE day = %s", (day,))
+        return {(uid, act): (quand, par is not None) for uid, act, quand, par in c.fetchall()}
+
+
+def declarer_activite(day, user_id, activite):
+    """Clic d'un joueur. Retourne "ajoute", "enleve" (encore en attente) ou "valide" (déjà validée)."""
+    with db() as c:
+        c.execute("""DELETE FROM activite_presences
+                     WHERE day = %s AND user_id = %s AND activite = %s AND valide_par IS NULL""",
+                  (day, user_id, activite))
+        if c.rowcount:
+            return "enleve"
+        c.execute("""INSERT INTO activite_presences (day, user_id, activite, pointe_par, pointe_a)
+                     VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                  (day, user_id, activite, user_id, datetime.now(TZ)))
+        return "ajoute" if c.rowcount else "valide"
+
+
+def corriger_activite(day, user_id, activite, par):
+    """Correction par un valideur : validée -> enlevée ; absente ou en attente -> validée."""
+    with db() as c:
+        c.execute("""DELETE FROM activite_presences
+                     WHERE day = %s AND user_id = %s AND activite = %s AND valide_par IS NOT NULL""",
+                  (day, user_id, activite))
+        if c.rowcount:
+            return
+        c.execute("""INSERT INTO activite_presences (day, user_id, activite, pointe_par, pointe_a, valide_par)
+                     VALUES (%s, %s, %s, %s, %s, %s)
+                     ON CONFLICT (day, user_id, activite) DO UPDATE SET valide_par = EXCLUDED.valide_par""",
+                  (day, user_id, activite, par, datetime.now(TZ), par))
+
+
+def get_attente():
+    """Présences à valider des 7 derniers jours (celles d'avant minuit restent donc validables)."""
+    with db() as c:
+        c.execute("""SELECT day, user_id, activite, pointe_a FROM activite_presences
+                     WHERE valide_par IS NULL AND day >= %s ORDER BY day, pointe_a""",
+                  (today() - timedelta(days=7),))
+        return c.fetchall()
+
+
+def trancher_activite(day, user_id, activite, ok, par):
+    """Valide ou refuse une présence en attente. Retourne False si quelqu'un l'a déjà traitée."""
+    with db() as c:
+        if ok:
+            c.execute("""UPDATE activite_presences SET valide_par = %s
+                         WHERE day = %s AND user_id = %s AND activite = %s AND valide_par IS NULL""",
+                      (par, day, user_id, activite))
+        else:
+            c.execute("""DELETE FROM activite_presences
+                         WHERE day = %s AND user_id = %s AND activite = %s AND valide_par IS NULL""",
+                      (day, user_id, activite))
+        return c.rowcount > 0
+
+
+def get_activite_table(day):
+    with db() as c:
+        c.execute("SELECT channel_id, message_id FROM activite_messages WHERE day = %s", (day,))
+        return c.fetchone()
+
+
+def build_activites_embed(day):
+    users = get_members()
+    data = get_activites(day)
+    embed = discord.Embed(
+        title=f"🌿🧪 Récolte & Laboratoire - {day:%d/%m/%Y}",
+        description=("Clique sur l'activité où tu es présent. Re-clique pour t'enlever.\n"
+                     "⏳ en attente de validation · ✅ validé"),
+        color=discord.Color.green(),
+    )
+    if not users:
+        embed.description += "\n\n⚠️ Aucun membre suivi : un admin doit taper `p!setrole`."
+        return embed
+
+    noms = {uid: discord.utils.escape_markdown(nom_propre(name) or str(uid)) for uid, name in users}
+    compteurs = []
+    for act, (label, emoji) in ACTIVITES.items():
+        presents = sorted((*data[(uid, act)], noms[uid]) for uid in noms if (uid, act) in data)
+        lignes = [f"{'✅' if ok else '⏳'} {nom} ({quand.astimezone(TZ):%H:%M})" for quand, ok, nom in presents]
+        valides = sum(ok for _q, ok, _n in presents)
+        attente = len(presents) - valides
+        titre = f"{emoji} {label} : {valides} validé(s)" + (f", {attente} en attente" if attente else "")
+        champs(embed, titre, lignes or ["*Personne pour l'instant*"])
+        compteurs.append(f"{emoji} {valides}/{len(users)}")
+
+    rien = [f"⚪ {noms[uid]}" for uid in noms if not any((uid, act) in data for act in ACTIVITES)]
+    if rien:
+        champs(embed, f"⚪ Aucune activité aujourd'hui ({len(rien)})", rien)
+    embed.set_footer(text=f"{' · '.join(compteurs)} • MAJ {datetime.now(TZ):%H:%M}")
+    return embed
+
+
+def build_semaine_embed(semaines=0):
+    """Total par membre, du lundi au dimanche (semaines=1 : la semaine dernière)."""
+    t = today()
+    debut = t - timedelta(days=t.weekday()) - timedelta(weeks=semaines)
+    fin = debut + timedelta(days=6)
+    with db() as c:
+        c.execute("""SELECT user_id, activite, COUNT(*) FROM activite_presences
+                     WHERE day BETWEEN %s AND %s AND valide_par IS NOT NULL
+                     GROUP BY user_id, activite""", (debut, fin))
+        totaux = {(uid, act): n for uid, act, n in c.fetchall()}
+
+    classement = []
+    for uid, name in get_members():
+        nombres = [totaux.get((uid, act), 0) for act in ACTIVITES]
+        detail = " · ".join(f"{emoji} {n}" for n, (_l, emoji) in zip(nombres, ACTIVITES.values()))
+        nom = discord.utils.escape_markdown(nom_propre(name) or str(uid))
+        classement.append((-sum(nombres), nom.casefold(), f"**{nom}** : {detail}"))
+    classement.sort()
+    embed = discord.Embed(title=f"📅 Récolte & Laboratoire - du {debut:%d/%m} au {fin:%d/%m}",
+                          description="\n".join(ligne for _t, _n, ligne in classement)[:4000] or "Aucun membre suivi.",
+                          color=discord.Color.gold())
+    embed.set_footer(text="Nombre de jours de présence validés")
+    return embed
+
+
+async def refresh_activites(day):
+    row = get_activite_table(day)
+    if not row:
+        return
+    channel = bot.get_channel(row[0])
+    if not channel:
+        return
+    try:
+        view = ActivitesView() if day == today() else None
+        await channel.get_partial_message(row[1]).edit(embed=build_activites_embed(day), view=view)
+    except discord.NotFound:
+        print(f"⚠️ Tableau récolte/labo du {day} introuvable (supprimé ?)")
+    except Exception as e:
+        print(f"Erreur refresh récolte/labo: {e!r}")
+
+
+async def create_daily_activites_table(force=False):
+    """Crée le tableau récolte/labo du jour s'il n'existe pas (force=True : le recrée)."""
+    ch_id = get_config("activites_channel")
+    channel = bot.get_channel(int(ch_id)) if ch_id else None
+    if not channel:
+        return
+    day = today()
+    existant = get_activite_table(day)
+    if existant and not force:
+        return
+    if existant:
+        try:
+            old = bot.get_channel(existant[0])
+            if old:
+                await old.get_partial_message(existant[1]).delete()
+        except discord.HTTPException:
+            pass
+
+    # Retire les boutons du tableau précédent
+    with db() as c:
+        c.execute("SELECT day FROM activite_messages WHERE day < %s ORDER BY day DESC LIMIT 1", (day,))
+        prev = c.fetchone()
+    if prev:
+        await refresh_activites(prev[0])
+
+    msg = await channel.send(embed=build_activites_embed(day), view=ActivitesView())
+    with db() as c:
+        c.execute("""INSERT INTO activite_messages (day, channel_id, message_id) VALUES (%s, %s, %s)
+                     ON CONFLICT (day) DO UPDATE
+                     SET channel_id = EXCLUDED.channel_id, message_id = EXCLUDED.message_id""",
+                  (day, channel.id, msg.id))
+    print(f"✅ Tableau récolte/labo créé pour le {day}")
+
+
+class CorrigerMembreView(discord.ui.View):
+    """Valideurs : ajoute ou enlève la présence d'un membre (vert = validé)."""
+
+    def __init__(self, day, uid, nom):
+        super().__init__(timeout=180)
+        self.day, self.uid, self.nom = day, uid, nom
+        self.rebuild()
+
+    def rebuild(self):
+        self.clear_items()
+        data = get_activites(self.day)
+        for act, (label, emoji) in ACTIVITES.items():
+            present = data.get((self.uid, act), (None, False))[1]
+            btn = discord.ui.Button(label=label, emoji=emoji, style=discord.ButtonStyle.success if present
+                                    else discord.ButtonStyle.secondary)
+            btn.callback = self.make_callback(act)
+            self.add_item(btn)
+
+    def texte(self):
+        return f"**{self.nom}** - {self.day:%d/%m} (vert = présence validée). Clique pour ajouter / enlever :"
+
+    def make_callback(self, act):
+        async def callback(interaction: discord.Interaction):
+            if self.uid == interaction.user.id and not interaction.user.guild_permissions.administrator:
+                return await interaction.response.send_message("❌ Tu ne peux pas valider ta propre présence.",
+                                                               ephemeral=True)
+            corriger_activite(self.day, self.uid, act, interaction.user.id)
+            self.rebuild()
+            await interaction.response.edit_message(content=self.texte(), view=self)
+            await refresh_activites(self.day)
+        return callback
+
+
+class CorrigerSelect(discord.ui.Select):
+    def __init__(self, day, chunk, index, total):
+        self.day = day
+        self.noms = {uid: nom_propre(name) or str(uid) for uid, name in chunk}
+        super().__init__(
+            placeholder="Choisis le membre..." if total == 1 else f"Membres - liste {index}/{total}",
+            options=[discord.SelectOption(label=nom[:100], value=str(uid)) for uid, nom in self.noms.items()])
+
+    async def callback(self, interaction: discord.Interaction):
+        uid = int(self.values[0])
+        view = CorrigerMembreView(self.day, uid, discord.utils.escape_markdown(self.noms[uid]))
+        await interaction.response.edit_message(content=view.texte(), view=view)
+
+
+class CorrigerView(discord.ui.View):
+    def __init__(self, day, users):
+        super().__init__(timeout=180)
+        chunks = [users[i:i + 25] for i in range(0, len(users), 25)][:5]   # limite Discord : 125 membres
+        for i, chunk in enumerate(chunks, 1):
+            self.add_item(CorrigerSelect(day, chunk, i, len(chunks)))
+
+
+class AttenteSelect(discord.ui.Select):
+    """Liste à choix multiples des présences en attente (25 max par liste)."""
+
+    def __init__(self, chunk, noms, index, total):
+        options = []
+        for day, uid, act, quand in chunk:
+            label, emoji = ACTIVITES.get(act, (act, "❔"))
+            options.append(discord.SelectOption(
+                label=(noms.get(uid) or str(uid))[:100], value=f"{day.isoformat()}|{uid}|{act}", emoji=emoji,
+                description=f"{label} - {day:%d/%m} à {quand.astimezone(TZ):%H:%M}"))
+        super().__init__(placeholder="Choisis qui valider ou refuser..." if total == 1
+                         else f"En attente - liste {index}/{total}",
+                         options=options, min_values=0, max_values=len(options), row=index - 1)
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()   # on garde juste la sélection, les boutons font le reste
+
+
+class ValiderView(discord.ui.View):
+    """Fenêtre privée d'un valideur : valider / refuser les présences en attente."""
+
+    def __init__(self, valideur):
+        super().__init__(timeout=300)
+        self.valideur = valideur
+        self.rebuild()
+
+    def rebuild(self):
+        self.clear_items()
+        noms = {uid: nom_propre(name) for uid, name in get_members()}
+        admin = self.valideur.guild_permissions.administrator
+        # On ne valide pas sa propre présence (sauf admin)
+        self.rows = [r for r in get_attente() if admin or r[1] != self.valideur.id]
+        chunks = [self.rows[i:i + 25] for i in range(0, len(self.rows), 25)][:4]
+        self.rows = [r for chunk in chunks for r in chunk]   # seulement ce qui est affiché
+        self.listes = [AttenteSelect(chunk, noms, i, len(chunks)) for i, chunk in enumerate(chunks, 1)]
+        if not self.listes:
+            return
+        for liste in self.listes:
+            self.add_item(liste)
+        for label, emoji, style, action in (
+                ("Valider la sélection", "✅", discord.ButtonStyle.success, self.valider),
+                ("Refuser la sélection", "❌", discord.ButtonStyle.danger, self.refuser),
+                ("Tout valider", "⚡", discord.ButtonStyle.primary, self.tout_valider)):
+            btn = discord.ui.Button(label=label, emoji=emoji, style=style, row=4)
+            btn.callback = action
+            self.add_item(btn)
+
+    def texte(self, intro=""):
+        if not self.rows:
+            return f"{intro}✅ Plus rien à valider."
+        return f"{intro}**{len(self.rows)} présence(s) en attente.** Choisis dans la liste, puis clique sur un bouton."
+
+    def selection(self):
+        choix = []
+        for liste in self.listes:
+            for v in liste.values:
+                d, uid, act = v.split("|", 2)
+                choix.append((date.fromisoformat(d), int(uid), act))
+        return choix
+
+    async def valider(self, interaction: discord.Interaction):
+        await self.trancher(interaction, self.selection(), True)
+
+    async def refuser(self, interaction: discord.Interaction):
+        await self.trancher(interaction, self.selection(), False)
+
+    async def tout_valider(self, interaction: discord.Interaction):
+        await self.trancher(interaction, [r[:3] for r in self.rows], True)
+
+    async def trancher(self, interaction: discord.Interaction, choix, ok):
+        if not is_valideur(interaction.user):
+            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True)
+        if not choix:
+            return await interaction.response.send_message("❌ Choisis d'abord quelqu'un dans la liste.",
+                                                           ephemeral=True)
+        faits = [ch for ch in choix if trancher_activite(*ch, ok, interaction.user.id)]
+        self.rebuild()
+        intro = f"{'✅' if ok else '❌'} {len(faits)} présence(s) {'validée(s)' if ok else 'refusée(s)'}.\n"
+        await interaction.response.edit_message(content=self.texte(intro), view=self)
+        for day in {d for d, _u, _a in faits}:
+            await refresh_activites(day)
+        if ok:
+            return
+        for day, uid, act in faits:
+            member = interaction.guild.get_member(uid)
+            if member:
+                label, emoji = ACTIVITES.get(act, (act, "❔"))
+                try:
+                    await member.send(f"❌ Ta présence {emoji} **{label}** du {day:%d/%m} a été refusée par "
+                                      f"**{interaction.user.display_name}**.")
+                except discord.HTTPException:
+                    pass
+
+
+class ActivitesView(discord.ui.View):
+    """Ligne 1 : boutons des joueurs. Ligne 2 : outils des valideurs."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        for act, (label, emoji) in ACTIVITES.items():
+            btn = discord.ui.Button(label=label, emoji=emoji, style=discord.ButtonStyle.success,
+                                    custom_id=f"activite:{act}", row=0)
+            btn.callback = self.make_callback(act)
+            self.add_item(btn)
+
+    @staticmethod
+    def make_callback(act):
+        async def callback(interaction: discord.Interaction):
+            day = today()
+            table = get_activite_table(day)
+            if not table or table[1] != interaction.message.id:
+                return await interaction.response.send_message(
+                    "❌ Ce tableau est terminé, utilise celui d'aujourd'hui.", ephemeral=True)
+            if interaction.user.id not in {uid for uid, _n in get_members()}:
+                return await interaction.response.send_message("❌ Tu ne fais pas partie des membres suivis.",
+                                                               ephemeral=True)
+            resultat = declarer_activite(day, interaction.user.id, act)
+            label, emoji = ACTIVITES[act]
+            reponse = {
+                "ajoute": "⏳ présence notée, un valideur doit la confirmer.",
+                "enleve": "↩️ présence enlevée.",
+                "valide": "✅ déjà validée. Demande à un valideur si c'est une erreur.",
+            }[resultat]
+            await interaction.response.send_message(f"{emoji} **{label}** : {reponse}", ephemeral=True)
+            await refresh_activites(day)
+        return callback
+
+    @discord.ui.button(label="Valider", emoji="✅", style=discord.ButtonStyle.primary,
+                       custom_id="activite_outil:valider", row=1)
+    async def valider(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_valideur(interaction.user):
+            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True)
+        view = ValiderView(interaction.user)
+        await interaction.response.send_message(view.texte(), view=view, ephemeral=True)
+
+    @discord.ui.button(label="Corriger", emoji="✏️", style=discord.ButtonStyle.secondary,
+                       custom_id="activite_outil:corriger", row=1)
+    async def corriger(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_valideur(interaction.user):
+            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True)
+        users = get_members()
+        if not users:
+            return await interaction.response.send_message("❌ Aucun membre suivi.", ephemeral=True)
+        await interaction.response.send_message("Qui veux-tu corriger ?", view=CorrigerView(today(), users),
+                                                ephemeral=True)
+
+    @discord.ui.button(label="Semaine", emoji="📅", style=discord.ButtonStyle.secondary,
+                       custom_id="activite_outil:semaine", row=1)
+    async def semaine(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not (is_valideur(interaction.user) or is_grade(interaction.user)):
+            return await interaction.response.send_message("❌ Réservé aux gradés.", ephemeral=True)
+        await interaction.response.send_message(embed=build_semaine_embed(), ephemeral=True)
+
+
+class ValideursSelect(discord.ui.MentionableSelect):
+    """Choix des valideurs : des rôles ET/OU des personnes (avec recherche)."""
+
+    def __init__(self):
+        genre = discord.SelectDefaultValueType
+        actuels = ([discord.SelectDefaultValue(id=i, type=genre.role) for i in ids_config("valideur_role_ids")]
+                   + [discord.SelectDefaultValue(id=i, type=genre.user) for i in ids_config("valideur_user_ids")])
+        super().__init__(placeholder="Choisis des rôles et/ou des personnes...", min_values=0, max_values=25,
+                         default_values=actuels[:25])
+
+    async def callback(self, interaction: discord.Interaction):
+        if not interaction.user.guild_permissions.administrator:
+            return await interaction.response.send_message("❌ Admin seulement.", ephemeral=True)
+        roles = [v for v in self.values if isinstance(v, discord.Role)]
+        personnes = [v for v in self.values if not isinstance(v, discord.Role) and not v.bot]
+        set_config("valideur_role_ids", ",".join(str(r.id) for r in roles))
+        set_config("valideur_user_ids", ",".join(str(p.id) for p in personnes))
+        liste = ", ".join(v.mention for v in roles + personnes) or "personne (seuls les admins peuvent valider)"
+        texte = f"✅ Valideurs récolte / labo : {liste}"
+        if any(r.is_default() for r in roles):
+            texte += "\n⚠️ Tu as choisi @everyone : **tout le monde** peut valider !"
+        await interaction.response.send_message(texte, ephemeral=True)
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def setvalideurs(ctx):
+    """Choisis qui peut valider les présences récolte / labo."""
+    view = discord.ui.View(timeout=180)
+    view.add_item(ValideursSelect())
+    await ctx.send("Qui peut **valider** les présences récolte / labo ? (rôles et/ou personnes)\n"
+                   "La liste choisie remplace l'ancienne. Les admins peuvent toujours valider.", view=view)
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def setactivites(ctx):
+    """Ce salon devient le salon récolte/labo (un tableau y sera posté chaque jour)."""
+    set_config("activites_channel", ctx.channel.id)
+    await create_daily_activites_table(force=True)
+    await ctx.send("✅ Tableau récolte / laboratoire créé. Un nouveau sera posté ici chaque jour.", delete_after=10)
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+@bot.command()
+@grade_only()
+async def activites(ctx, semaines: int = 0):
+    """p!activites -> totaux de la semaine | p!activites 1 -> la semaine dernière"""
+    await ctx.send(embed=build_semaine_embed(max(0, min(semaines, 52))))
 
 
 # ==================== WARNS ====================
@@ -697,6 +1170,7 @@ class RoleMenu(discord.ui.Select):
         await interaction.response.edit_message(content="⏳ Synchronisation...", view=None)
         await sync_members()
         await refresh_tableau(today())
+        await refresh_activites(today())
         await interaction.edit_original_response(
             content=f"✅ Rôle suivi : **{role.name}** → **{len(get_members())}** membre(s).")
 
@@ -765,6 +1239,7 @@ async def sync(ctx):
         return await ctx.send("❌ Rôle introuvable. Un admin doit taper `p!setrole`.")
     await sync_members()
     await refresh_tableau(today())
+    await refresh_activites(today())
     await ctx.send(f"✅ Synchronisé : **{len(get_members())}** membre(s) via : {', '.join(r.name for r in roles)}")
 
 
@@ -772,6 +1247,7 @@ async def sync(ctx):
 @grade_only()
 async def forceupdate(ctx):
     await refresh_tableau(today())
+    await refresh_activites(today())
     await ctx.send("✅ Tableau mis à jour.")
 
 
@@ -847,10 +1323,12 @@ async def absences(ctx, member: discord.Member, days: int = 30):
 async def aide(ctx):
     embed = discord.Embed(title=f"📜 Commandes du bot {NOM_SERVEUR}", color=discord.Color.blurple())
     embed.add_field(name="Configuration (admin)",
-                    value="`p!setpresence` · `p!setrole` · `p!setgrade` · `p!reset confirm`", inline=False)
+                    value="`p!setpresence` · `p!setactivites` · `p!setvalideurs` · `p!setrole` · `p!setgrade` · `p!reset confirm`", inline=False)
     embed.add_field(name="Présence (gradés)",
                     value="`p!stats` · `p!history [jours]` · `p!absences @membre [jours]`\n"
                           "`p!listusers` · `p!sync` · `p!forceupdate`", inline=False)
+    embed.add_field(name="Récolte / Laboratoire (gradés)",
+                    value="`p!activites` (cette semaine) · `p!activites 1` (semaine dernière)", inline=False)
     embed.add_field(name="Warns (gradés)",
                     value="**Clic droit sur le joueur → Applications → Warn** (le plus simple)\n"
                           "`/warn` · `/warns` · `/unwarn`\n"
@@ -885,6 +1363,10 @@ async def tableau_du_jour():
         await create_daily_presence_table()
     except Exception as e:
         print(f"Erreur tableau_du_jour: {e!r}")
+    try:
+        await create_daily_activites_table()
+    except Exception as e:
+        print(f"Erreur tableau récolte/labo: {e!r}")
 
 
 @tasks.loop(minutes=10)
