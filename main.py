@@ -23,6 +23,9 @@ WARN_MAX = 3                # au 3e warn -> "c'est terminé"
 WARN_EXPIRATION_JOURS = 7   # chaque warn disparaît tout seul après 7 jours
 LOCK_ID = 828282            # différent de celui du bot quota (ne pas mettre 727272)
 
+EFFACE_APRES = 5            # secondes avant que les petits messages privés s'effacent tout seuls
+FERME_APRES = 180           # secondes avant que les fenêtres Valider / Corriger / Semaine se ferment toutes seules
+
 HEURE_OP = f"{OPERATION_HOUR}h{OPERATION_MINUTE:02d}"
 STATUTS = {
     "present": ("✅", "Présent"),
@@ -404,10 +407,10 @@ async def verifier(interaction: discord.Interaction):
     day = get_table_day(interaction.message.id)
     if day != today():
         await interaction.response.send_message("❌ Ce tableau est terminé, utilise celui d'aujourd'hui.",
-                                                ephemeral=True)
+                                                ephemeral=True, delete_after=EFFACE_APRES)
         return None
     if interaction.user.id not in {uid for uid, _n in get_members()}:
-        await interaction.response.send_message("❌ Tu ne fais pas partie des membres suivis.", ephemeral=True)
+        await interaction.response.send_message("❌ Tu ne fais pas partie des membres suivis.", ephemeral=True, delete_after=EFFACE_APRES)
         return None
     return day
 
@@ -421,11 +424,8 @@ async def enregistrer(interaction: discord.Interaction, day, status, note=None):
             DO UPDATE SET status = EXCLUDED.status, note = EXCLUDED.note,
                           username = EXCLUDED.username, submitted_at = NOW()
         """, (day, interaction.user.id, interaction.user.display_name, status, note))
-    emoji, label = STATUTS[status]
-    await interaction.response.send_message(
-        f"{emoji} **{label}**" + (f" ({note})" if note else "") + " enregistré ! Tu peux changer en recliquant.",
-        ephemeral=True)
-    await refresh_tableau(day)
+    # Pas de message à rejeter : le tableau se met à jour directement, c'est la confirmation
+    await interaction.response.edit_message(embed=build_embed(day), view=PresenceView())
 
 
 class RetardModal(discord.ui.Modal, title="⏰ En retard"):
@@ -438,9 +438,9 @@ class RetardModal(discord.ui.Modal, title="⏰ En retard"):
     async def on_submit(self, interaction: discord.Interaction):
         txt = self.minutes.value.strip()
         if not txt.isdigit():
-            return await interaction.response.send_message("❌ Mets juste un nombre (ex : 15).", ephemeral=True)
+            return await interaction.response.send_message("❌ Mets juste un nombre (ex : 15).", ephemeral=True, delete_after=EFFACE_APRES)
         if self.day != today():
-            return await interaction.response.send_message("❌ Ce tableau est terminé.", ephemeral=True)
+            return await interaction.response.send_message("❌ Ce tableau est terminé.", ephemeral=True, delete_after=EFFACE_APRES)
         await enregistrer(interaction, self.day, "late", f"{int(txt)} min")
 
 
@@ -471,7 +471,7 @@ class PresenceView(discord.ui.View):
                        custom_id="presence:rappel", row=1)
     async def rappel(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_grade(interaction.user):
-            return await interaction.response.send_message("❌ Réservé aux gradés.", ephemeral=True)
+            return await interaction.response.send_message("❌ Réservé aux gradés.", ephemeral=True, delete_after=EFFACE_APRES)
         await interaction.response.defer(ephemeral=True)
 
         day = today()
@@ -493,7 +493,8 @@ class PresenceView(discord.ui.View):
                 sent += 1
             except discord.HTTPException:
                 pass
-        await interaction.followup.send(f"✅ Rappel envoyé à **{sent}** membre(s).", ephemeral=True)
+        msg = await interaction.followup.send(f"✅ Rappel envoyé à **{sent}** membre(s).", ephemeral=True, wait=True)
+        await msg.delete(delay=EFFACE_APRES)
 
 
 # ==================== RÉCOLTE / LABORATOIRE ====================
@@ -705,7 +706,7 @@ class CorrigerMembreView(discord.ui.View):
         async def callback(interaction: discord.Interaction):
             if self.uid == interaction.user.id and not interaction.user.guild_permissions.administrator:
                 return await interaction.response.send_message("❌ Tu ne peux pas valider ta propre présence.",
-                                                               ephemeral=True)
+                                                               ephemeral=True, delete_after=EFFACE_APRES)
             corriger_activite(self.day, self.uid, act, interaction.user.id)
             self.rebuild()
             await interaction.response.edit_message(content=self.texte(), view=self)
@@ -806,14 +807,16 @@ class ValiderView(discord.ui.View):
 
     async def trancher(self, interaction: discord.Interaction, choix, ok):
         if not is_valideur(interaction.user):
-            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True)
+            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True, delete_after=EFFACE_APRES)
         if not choix:
             return await interaction.response.send_message("❌ Choisis d'abord quelqu'un dans la liste.",
-                                                           ephemeral=True)
+                                                           ephemeral=True, delete_after=EFFACE_APRES)
         faits = [ch for ch in choix if trancher_activite(*ch, ok, interaction.user.id)]
         self.rebuild()
         intro = f"{'✅' if ok else '❌'} {len(faits)} présence(s) {'validée(s)' if ok else 'refusée(s)'}.\n"
-        await interaction.response.edit_message(content=self.texte(intro), view=self)
+        # Quand il n'y a plus rien à valider, la fenêtre se ferme toute seule
+        await interaction.response.edit_message(content=self.texte(intro), view=self,
+                                                delete_after=None if self.rows else EFFACE_APRES)
         for day in {d for d, _u, _a in faits}:
             await refresh_activites(day)
         if ok:
@@ -847,46 +850,47 @@ class ActivitesView(discord.ui.View):
             table = get_activite_table(day)
             if not table or table[1] != interaction.message.id:
                 return await interaction.response.send_message(
-                    "❌ Ce tableau est terminé, utilise celui d'aujourd'hui.", ephemeral=True)
+                    "❌ Ce tableau est terminé, utilise celui d'aujourd'hui.", ephemeral=True, delete_after=EFFACE_APRES)
             if interaction.user.id not in {uid for uid, _n in get_members()}:
                 return await interaction.response.send_message("❌ Tu ne fais pas partie des membres suivis.",
-                                                               ephemeral=True)
+                                                               ephemeral=True, delete_after=EFFACE_APRES)
             resultat = declarer_activite(day, interaction.user.id, act)
             label, emoji = ACTIVITES[act]
-            reponse = {
-                "ajoute": "⏳ présence notée, un valideur doit la confirmer.",
-                "enleve": "↩️ présence enlevée.",
-                "valide": "✅ déjà validée. Demande à un valideur si c'est une erreur.",
-            }[resultat]
-            await interaction.response.send_message(f"{emoji} **{label}** : {reponse}", ephemeral=True)
-            await refresh_activites(day)
+            if resultat == "valide":
+                return await interaction.response.send_message(
+                    f"{emoji} **{label}** : ✅ déjà validée. Demande à un valideur si c'est une erreur.",
+                    ephemeral=True, delete_after=EFFACE_APRES)
+            # Pas de message à rejeter : le tableau se met à jour directement, c'est la confirmation
+            await interaction.response.edit_message(embed=build_activites_embed(day), view=ActivitesView())
         return callback
 
     @discord.ui.button(label="Valider", emoji="✅", style=discord.ButtonStyle.primary,
                        custom_id="activite_outil:valider", row=1)
     async def valider(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_valideur(interaction.user):
-            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True)
+            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True, delete_after=EFFACE_APRES)
         view = ValiderView(interaction.user)
-        await interaction.response.send_message(view.texte(), view=view, ephemeral=True)
+        await interaction.response.send_message(view.texte(), view=view, ephemeral=True,
+                                                delete_after=FERME_APRES if view.rows else EFFACE_APRES)
 
     @discord.ui.button(label="Corriger", emoji="✏️", style=discord.ButtonStyle.secondary,
                        custom_id="activite_outil:corriger", row=1)
     async def corriger(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_valideur(interaction.user):
-            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True)
+            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True, delete_after=EFFACE_APRES)
         users = get_members()
         if not users:
-            return await interaction.response.send_message("❌ Aucun membre suivi.", ephemeral=True)
+            return await interaction.response.send_message("❌ Aucun membre suivi.", ephemeral=True, delete_after=EFFACE_APRES)
         await interaction.response.send_message("Qui veux-tu corriger ?", view=CorrigerView(today(), users),
-                                                ephemeral=True)
+                                                ephemeral=True, delete_after=FERME_APRES)
 
     @discord.ui.button(label="Semaine", emoji="📅", style=discord.ButtonStyle.secondary,
                        custom_id="activite_outil:semaine", row=1)
     async def semaine(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not (is_valideur(interaction.user) or is_grade(interaction.user)):
-            return await interaction.response.send_message("❌ Réservé aux gradés.", ephemeral=True)
-        await interaction.response.send_message(embed=build_semaine_embed(), ephemeral=True)
+            return await interaction.response.send_message("❌ Réservé aux gradés.", ephemeral=True, delete_after=EFFACE_APRES)
+        await interaction.response.send_message(embed=build_semaine_embed(), ephemeral=True,
+                                                delete_after=FERME_APRES)
 
 
 class ValideursSelect(discord.ui.MentionableSelect):
@@ -901,7 +905,7 @@ class ValideursSelect(discord.ui.MentionableSelect):
 
     async def callback(self, interaction: discord.Interaction):
         if not interaction.user.guild_permissions.administrator:
-            return await interaction.response.send_message("❌ Admin seulement.", ephemeral=True)
+            return await interaction.response.send_message("❌ Admin seulement.", ephemeral=True, delete_after=EFFACE_APRES)
         roles = [v for v in self.values if isinstance(v, discord.Role)]
         personnes = [v for v in self.values if not isinstance(v, discord.Role) and not v.bot]
         set_config("valideur_role_ids", ",".join(str(r.id) for r in roles))
