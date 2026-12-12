@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import time as _time
 import unicodedata
 from contextlib import contextmanager
@@ -46,6 +48,8 @@ class PresenceBot(commands.Bot):
         self.add_view(PresenceView())
         self.add_view(ActivitesView())
         self.add_view(PanneauView())
+        self.add_view(SpeedoView())
+        self.add_view(VentesView())
         # Clic droit sur un joueur > Applications > Warn / Voir les warns
         self.tree.add_command(menu_warn)
         self.tree.add_command(menu_voir_warns)
@@ -152,6 +156,25 @@ def migrate_database():
                 channel_id BIGINT NOT NULL,
                 message_id BIGINT NOT NULL
             )""")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS speedos (
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                username TEXT,
+                recoltes TEXT NOT NULL,
+                cree_a TIMESTAMPTZ NOT NULL
+            )""")
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS ventes_pochons (
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                username TEXT,
+                pochons INTEGER NOT NULL,
+                cree_a TIMESTAMPTZ NOT NULL
+            )""")
+        # valide_par vide = en attente de validation
+        c.execute("ALTER TABLE speedos ADD COLUMN IF NOT EXISTS valide_par BIGINT")
+        c.execute("ALTER TABLE ventes_pochons ADD COLUMN IF NOT EXISTS valide_par BIGINT")
     print("✅ Base de données prête !")
 
 
@@ -519,6 +542,16 @@ def corriger_activite(day, user_id, activite, par):
 
 
 def get_attente():
+    """Tout ce qui est à valider : (jour, membre, clé, heure, emoji, texte).
+    La clé est l'activité ("recolte"), ou "table#id" pour un speedo ou une vente."""
+    rows = []
+    for day, uid, act, quand in get_attente_activites():
+        label, emoji = ACTIVITES.get(act, (act, "❔"))
+        rows.append((day, uid, act, quand, emoji, label))
+    return rows + get_attente_saisies()
+
+
+def get_attente_activites():
     """Présences à valider des 7 derniers jours (celles d'avant minuit restent donc validables)."""
     with db() as c:
         c.execute("""SELECT day, user_id, activite, pointe_a FROM activite_presences
@@ -528,7 +561,9 @@ def get_attente():
 
 
 def trancher_activite(day, user_id, activite, ok, par):
-    """Valide ou refuse une présence en attente. Retourne False si quelqu'un l'a déjà traitée."""
+    """Valide ou refuse (supprime) ce qui est en attente. Retourne False si quelqu'un l'a déjà traité."""
+    if "#" in activite:
+        return trancher_saisie(activite, ok, par)
     with db() as c:
         if ok:
             c.execute("""UPDATE activite_presences SET valide_par = %s
@@ -709,15 +744,14 @@ class CorrigerView(discord.ui.View):
 
 
 class AttenteSelect(discord.ui.Select):
-    """Liste à choix multiples des présences en attente (25 max par liste)."""
+    """Liste à choix multiples de ce qui est en attente (25 max par liste)."""
 
     def __init__(self, chunk, noms, index, total):
         options = []
-        for day, uid, act, quand in chunk:
-            label, emoji = ACTIVITES.get(act, (act, "❔"))
+        for day, uid, act, quand, emoji, texte in chunk:
             options.append(discord.SelectOption(
                 label=(noms.get(uid) or str(uid))[:100], value=f"{day.isoformat()}|{uid}|{act}", emoji=emoji,
-                description=f"{label} - {day:%d/%m} à {quand.astimezone(TZ):%H:%M}"))
+                description=f"{day:%d/%m} à {quand.astimezone(TZ):%H:%M} - {texte}"[:100]))
         super().__init__(placeholder="Choisis qui valider ou refuser..." if total == 1
                          else f"En attente - liste {index}/{total}",
                          options=options, min_values=0, max_values=len(options), row=index - 1)
@@ -727,7 +761,7 @@ class AttenteSelect(discord.ui.Select):
 
 
 class ValiderView(discord.ui.View):
-    """Fenêtre privée d'un valideur : valider / refuser les présences en attente."""
+    """Fenêtre privée d'un valideur : valider / refuser présences, speedos et ventes."""
 
     def __init__(self, valideur):
         super().__init__(timeout=300)
@@ -738,7 +772,7 @@ class ValiderView(discord.ui.View):
         self.clear_items()
         noms = {uid: nom_propre(name) for uid, name in get_members()}
         admin = self.valideur.guild_permissions.administrator
-        # On ne valide pas sa propre présence (sauf admin)
+        # On ne se valide pas soi-même (sauf admin)
         self.rows = [r for r in get_attente() if admin or r[1] != self.valideur.id]
         chunks = [self.rows[i:i + 25] for i in range(0, len(self.rows), 25)][:4]
         self.rows = [r for chunk in chunks for r in chunk]   # seulement ce qui est affiché
@@ -758,7 +792,7 @@ class ValiderView(discord.ui.View):
     def texte(self, intro=""):
         if not self.rows:
             return f"{intro}✅ Plus rien à valider."
-        return f"{intro}**{len(self.rows)} présence(s) en attente.** Choisis dans la liste, puis clique sur un bouton."
+        return f"{intro}**{len(self.rows)} en attente.** Choisis dans la liste, puis clique sur un bouton."
 
     def selection(self):
         choix = []
@@ -783,22 +817,25 @@ class ValiderView(discord.ui.View):
         if not choix:
             return await interaction.response.send_message("❌ Choisis d'abord quelqu'un dans la liste.",
                                                            ephemeral=True, delete_after=EFFACE_APRES)
+        textes = {r[:3]: f"{r[4]} **{r[5]}**" for r in self.rows}
         faits = [ch for ch in choix if trancher_activite(*ch, ok, interaction.user.id)]
         self.rebuild()
-        intro = f"{'✅' if ok else '❌'} {len(faits)} présence(s) {'validée(s)' if ok else 'refusée(s)'}.\n"
+        intro = f"{'✅' if ok else '❌'} {len(faits)} {'validé(s)' if ok else 'refusé(s)'}.\n"
         # Quand il n'y a plus rien à valider, la fenêtre se ferme toute seule
         await interaction.response.edit_message(content=self.texte(intro), view=self,
                                                 delete_after=None if self.rows else EFFACE_APRES)
-        for day in {d for d, _u, _a in faits}:
+        for day in {d for d, _u, a in faits if "#" not in a}:
             await refresh_activites(day)
+        for table in {a.split("#")[0] for _d, _u, a in faits if "#" in a}:
+            await refresh_fixe(table)
         if ok:
             return
         for day, uid, act in faits:
             member = interaction.guild.get_member(uid)
             if member:
-                label, emoji = ACTIVITES.get(act, (act, "❔"))
+                quoi = textes[(day, uid, act)]
                 try:
-                    await member.send(f"❌ Ta présence {emoji} **{label}** du {day:%d/%m} a été refusée par "
+                    await member.send(f"❌ Refusé : {quoi} du {day:%d/%m}, par "
                                       f"**{interaction.user.display_name}**.")
                 except discord.HTTPException:
                     pass
@@ -921,7 +958,7 @@ class ValideursSelect(discord.ui.MentionableSelect):
         set_config("valideur_role_ids", ",".join(str(r.id) for r in roles))
         set_config("valideur_user_ids", ",".join(str(p.id) for p in personnes))
         liste = ", ".join(v.mention for v in roles + personnes) or "personne (seuls les admins peuvent valider)"
-        texte = f"✅ Valideurs récolte / labo : {liste}"
+        texte = f"✅ Valideurs récolte / labo / speedos / ventes : {liste}"
         if any(r.is_default() for r in roles):
             texte += "\n⚠️ Tu as choisi @everyone : **tout le monde** peut valider !"
         await interaction.response.send_message(texte, ephemeral=True)
@@ -934,10 +971,10 @@ async def setpanneau(ctx):
     """Poste ici le panneau du staff (à faire dans un salon privé)."""
     await ctx.send(embed=discord.Embed(
         title="🛠️ Présences - Panneau du staff",
-        description=("**Récolte / Laboratoire** (valideurs)\n"
-                     "✅ **Valider** : confirmer ou refuser les présences\n"
-                     "✏️ **Corriger** : ajouter ou enlever quelqu'un\n"
-                     "📅 **Semaine** : total de chacun\n\n"
+        description=("**Récolte / Laboratoire / Speedos / Ventes** (valideurs)\n"
+                     "✅ **Valider** : confirmer ou refuser ce qui est en attente\n"
+                     "✏️ **Corriger** : récolte / labo, ajouter ou enlever quelqu'un\n"
+                     "📅 **Semaine** : récolte / labo, total de chacun\n\n"
                      f"**Opération de {HEURE_OP}** (gradés)\n"
                      "📢 **Rappel opération** : message privé à ceux qui n'ont pas répondu"),
         color=discord.Color.dark_gold()), view=PanneauView())
@@ -950,7 +987,7 @@ async def setvalideurs(ctx):
     """Choisis qui peut valider les présences récolte / labo."""
     view = discord.ui.View(timeout=180)
     view.add_item(ValideursSelect())
-    await ctx.send("Qui peut **valider** les présences récolte / labo ? (rôles et/ou personnes)\n"
+    await ctx.send("Qui peut **valider** la récolte, le labo, les speedos et les ventes ? (rôles et/ou personnes)\n"
                    "La liste choisie remplace l'ancienne. Les admins peuvent toujours valider.", view=view)
 
 
@@ -973,6 +1010,378 @@ async def setactivites(ctx):
 async def activites(ctx, semaines: int = 0):
     """p!activites -> totaux de la semaine | p!activites 1 -> la semaine dernière"""
     await ctx.send(embed=build_semaine_embed(max(0, min(semaines, 52))))
+
+
+# ==================== SPEEDOS / VENTES DE POCHONS ====================
+# Deux tableaux fixes (un seul message chacun, mis à jour à chaque clic), postés avec p!setspeedo et p!setventes.
+# Chaque saisie attend un valideur (bouton Valider du panneau staff) avant de compter dans les classements.
+# Les classements repartent à zéro chaque lundi ; le total depuis le début reste affiché.
+
+DERNIERS_SPEEDOS = 8        # nombre de speedos détaillés dans le tableau
+TABLES_SAISIE = ("speedos", "ventes_pochons")
+
+
+def debut_semaine(semaines=0):
+    """Lundi à 0h, heure de Paris (semaines=1 : la semaine dernière)."""
+    t = today()
+    lundi = t - timedelta(days=t.weekday()) - timedelta(weeks=semaines)
+    return datetime(lundi.year, lundi.month, lundi.day, tzinfo=TZ)
+
+
+def titre_semaine(semaines):
+    debut = debut_semaine(semaines).date()
+    return f"du {debut:%d/%m} au {debut + timedelta(days=6):%d/%m}"
+
+
+def nombre(n):
+    """12500 -> 12 500"""
+    return f"{n:,}".replace(",", " ")
+
+
+def nom_affiche(uid, username, noms):
+    return discord.utils.escape_markdown(nom_propre(noms.get(uid) or username) or str(uid))
+
+
+def rang(i):
+    return ("🥇", "🥈", "🥉")[i] if i < 3 else f"**{i + 1}.**"
+
+
+def couper(lignes, limite):
+    """Garde le maximum de lignes entières sous la limite de Discord."""
+    garde, taille = [], 0
+    for i, ligne in enumerate(lignes):
+        if taille + len(ligne) + 1 > limite - 30:
+            garde.append(f"*… et {len(lignes) - i} de plus*")
+            break
+        garde.append(ligne)
+        taille += len(ligne) + 1
+    return "\n".join(garde)
+
+
+def lire_recoltes(texte):
+    """"200 weed" (une récolte par ligne, ou séparées par des virgules) -> [["weed", 200]]. None si mal écrit."""
+    total = {}
+    for morceau in re.split(r"[\n,;+]+", texte):
+        morceau = " ".join(nom_propre(morceau).split())
+        if not morceau:
+            continue
+        m = re.fullmatch(r"(\d{1,6})\s*(?:[x×*]\s+)?(\D.*)", morceau)
+        if m:
+            qte, nom = m.groups()
+        else:
+            m = re.fullmatch(r"(.*\D)\s*[:x×*]?\s+(\d{1,6})", morceau)   # "weed 200" marche aussi
+            if not m:
+                return None
+            nom, qte = m.groups()
+        nom = nom.strip(" :-").capitalize()[:30]
+        if not nom or int(qte) == 0:
+            return None
+        total[nom] = total.get(nom, 0) + int(qte)
+    return [[nom, qte] for nom, qte in total.items()][:10] or None
+
+
+def texte_recoltes(recoltes):
+    return " · ".join(f"{nombre(q)} {discord.utils.escape_markdown(n)}" for n, q in recoltes)
+
+
+def ajouter_speedo(user, recoltes):
+    with db() as c:
+        c.execute("INSERT INTO speedos (user_id, username, recoltes, cree_a) VALUES (%s, %s, %s, %s)",
+                  (user.id, user.display_name, json.dumps(recoltes, ensure_ascii=False), datetime.now(TZ)))
+
+
+def ajouter_vente(user, pochons):
+    with db() as c:
+        c.execute("INSERT INTO ventes_pochons (user_id, username, pochons, cree_a) VALUES (%s, %s, %s, %s)",
+                  (user.id, user.display_name, pochons, datetime.now(TZ)))
+
+
+def get_attente_saisies():
+    """Speedos et ventes en attente, au même format que get_attente()."""
+    with db() as c:
+        c.execute("SELECT id, user_id, recoltes, cree_a FROM speedos WHERE valide_par IS NULL")
+        rows = [(quand.astimezone(TZ).date(), uid, f"speedos#{i}", quand, "🚐",
+                 "Speedo : " + ", ".join(f"{nombre(q)} {n}" for n, q in json.loads(rec)))
+                for i, uid, rec, quand in c.fetchall()]
+        c.execute("SELECT id, user_id, pochons, cree_a FROM ventes_pochons WHERE valide_par IS NULL")
+        rows += [(quand.astimezone(TZ).date(), uid, f"ventes_pochons#{i}", quand, "💰",
+                  f"Vente : {nombre(n)} pochon(s)")
+                 for i, uid, n, quand in c.fetchall()]
+    return sorted(rows, key=lambda r: r[3])
+
+
+def trancher_saisie(cle, ok, par):
+    """Valide ou refuse (supprime) un speedo ou une vente en attente."""
+    table, num = cle.split("#")
+    assert table in TABLES_SAISIE
+    with db() as c:
+        if ok:
+            c.execute(f"UPDATE {table} SET valide_par = %s WHERE id = %s AND valide_par IS NULL", (par, int(num)))
+        else:
+            c.execute(f"DELETE FROM {table} WHERE id = %s AND valide_par IS NULL", (int(num),))
+        return c.rowcount > 0
+
+
+def retirer_derniere(table, user_id, en_attente=False):
+    """Enlève la dernière saisie d'un membre (en_attente : seulement si pas encore validée).
+    Retourne son contenu, ou None."""
+    assert table in TABLES_SAISIE
+    colonne = "recoltes" if table == "speedos" else "pochons"
+    with db() as c:
+        filtre = "AND valide_par IS NULL" if en_attente else ""
+        c.execute(f"SELECT id, {colonne} FROM {table} WHERE user_id = %s {filtre} ORDER BY id DESC LIMIT 1", (user_id,))
+        row = c.fetchone()
+        if not row:
+            return None
+        c.execute(f"DELETE FROM {table} WHERE id = %s {filtre}", (row[0],))
+        if not c.rowcount:   # validée juste entre-temps
+            return None
+    if table == "speedos":
+        return f"🚐 {texte_recoltes(json.loads(row[1]))}"
+    return f"💰 {nombre(row[1])} pochon(s)"
+
+
+def build_speedos_embed(semaines=0):
+    noms = dict(get_members())
+    with db() as c:
+        c.execute("""SELECT user_id, username, recoltes, cree_a, valide_par FROM speedos
+                     WHERE cree_a >= %s AND cree_a < %s ORDER BY cree_a DESC""",
+                  (debut_semaine(semaines), debut_semaine(semaines - 1)))
+        rows = [(uid, nom_affiche(uid, name, noms), json.loads(rec), quand, par is not None)
+                for uid, name, rec, quand, par in c.fetchall()]
+    valides = [r for r in rows if r[4]]
+
+    par_membre, par_recolte = {}, {}
+    for uid, nom, recoltes, _q, _ok in valides:
+        par_membre.setdefault(uid, [0, nom])[0] += 1
+        for r, q in recoltes:
+            par_recolte[r] = par_recolte.get(r, 0) + q
+
+    derniers = [f"{'✅' if ok else '⏳'} **{nom}** - {quand.astimezone(TZ):%d/%m à %H:%M}\n┗ {texte_recoltes(recoltes)}"
+                for _u, nom, recoltes, quand, ok in rows[:DERNIERS_SPEEDOS]]
+    embed = discord.Embed(
+        title=f"🚐 Speedos - {titre_semaine(semaines)}",
+        description="Tu as rempli un speedo ? Clique sur **J'ai fait un speedo**.\n"
+                    "⏳ en attente de validation · ✅ validé\n\n"
+                    + (couper(derniers, 3000) or "*Aucun speedo pour l'instant*"),
+        color=discord.Color.teal())
+    if valides:
+        classement = sorted(par_membre.values(), key=lambda v: (-v[0], v[1].casefold()))
+        recoltes = sorted(par_recolte.items(), key=lambda v: (-v[1], v[0]))
+        embed.add_field(name="🏆 Qui en a fait le plus", inline=False,
+                        value=couper([f"{rang(i)} {nom} : **{n}** speedo(s)" for i, (n, nom) in enumerate(classement)], 1024))
+        embed.add_field(name="🌿 Total des récoltes", inline=False,
+                        value=couper([f"{discord.utils.escape_markdown(r)} : **{nombre(q)}**" for r, q in recoltes], 1024))
+    embed.set_footer(text=f"{len(valides)} speedo(s) validé(s) · {len(rows) - len(valides)} en attente • "
+                          f"MAJ {datetime.now(TZ):%H:%M}")
+    return embed
+
+
+def build_ventes_embed(semaines=0):
+    noms = dict(get_members())
+    with db() as c:
+        c.execute("""SELECT user_id, MAX(username), SUM(pochons) FROM ventes_pochons
+                     WHERE cree_a >= %s AND cree_a < %s AND valide_par IS NOT NULL GROUP BY user_id""",
+                  (debut_semaine(semaines), debut_semaine(semaines - 1)))
+        semaine = [(int(n), nom_affiche(uid, name, noms), uid) for uid, name, n in c.fetchall()]
+        c.execute("SELECT user_id, SUM(pochons) FROM ventes_pochons WHERE valide_par IS NOT NULL GROUP BY user_id")
+        totaux = {uid: int(n) for uid, n in c.fetchall()}
+        c.execute("""SELECT user_id, username, pochons, cree_a FROM ventes_pochons
+                     WHERE cree_a >= %s AND cree_a < %s AND valide_par IS NULL ORDER BY cree_a DESC""",
+                  (debut_semaine(semaines), debut_semaine(semaines - 1)))
+        attente = [f"⏳ {nom_affiche(uid, name, noms)} : {nombre(n)} pochon(s) ({quand.astimezone(TZ):%d/%m %H:%M})"
+                   for uid, name, n, quand in c.fetchall()]
+    semaine.sort(key=lambda v: (-v[0], v[1].casefold()))
+    lignes = [f"{rang(i)} **{nom}** a vendu **{nombre(n)}** pochon(s) · total {nombre(totaux[uid])}"
+              for i, (n, nom, uid) in enumerate(semaine)]
+    embed = discord.Embed(
+        title=f"🏆 Classement des ventes - {titre_semaine(semaines)}",
+        description="Tu as vendu ? Clique sur **J'ai vendu** et mets le nombre de pochons.\n\n"
+                    + (couper(lignes, 3900) or "*Aucune vente validée pour l'instant*"),
+        color=discord.Color.gold())
+    if attente:
+        embed.add_field(name=f"⏳ En attente de validation ({len(attente)})", value=couper(attente, 1024), inline=False)
+    embed.set_footer(text=f"Semaine : {nombre(sum(v[0] for v in semaine))} pochons • "
+                          f"Depuis le début : {nombre(sum(totaux.values()))} • MAJ {datetime.now(TZ):%H:%M}")
+    return embed
+
+
+def tableau_fixe(table):
+    """(embed, boutons) du tableau fixe."""
+    if table == "speedos":
+        return build_speedos_embed(), SpeedoView()
+    return build_ventes_embed(), VentesView()
+
+
+async def refresh_fixe(table):
+    ch_id, msg_id = get_config(f"{table}_channel"), get_config(f"{table}_msg")
+    channel = bot.get_channel(int(ch_id)) if ch_id and msg_id else None
+    if not channel:
+        return
+    embed, view = tableau_fixe(table)
+    try:
+        await channel.get_partial_message(int(msg_id)).edit(embed=embed, view=view)
+    except discord.NotFound:
+        print(f"⚠️ Tableau {table} introuvable (supprimé ?)")
+    except Exception as e:
+        print(f"Erreur refresh {table}: {e!r}")
+
+
+async def poster_fixe(ctx, table):
+    """Poste le tableau dans ce salon et supprime l'ancien (les données sont gardées)."""
+    ancien_ch, ancien_msg = get_config(f"{table}_channel"), get_config(f"{table}_msg")
+    embed, view = tableau_fixe(table)
+    msg = await ctx.channel.send(embed=embed, view=view)
+    set_config(f"{table}_channel", ctx.channel.id)
+    set_config(f"{table}_msg", msg.id)
+    try:
+        old = bot.get_channel(int(ancien_ch)) if ancien_ch and ancien_msg else None
+        if old:
+            await old.get_partial_message(int(ancien_msg)).delete()
+    except discord.HTTPException:
+        pass
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+async def est_suivi(interaction: discord.Interaction):
+    if interaction.user.id in {uid for uid, _n in get_members()}:
+        return True
+    await interaction.response.send_message("❌ Tu ne fais pas partie des membres suivis.",
+                                            ephemeral=True, delete_after=EFFACE_APRES)
+    return False
+
+
+async def maj_message(interaction: discord.Interaction, table):
+    """Le tableau se met à jour directement, c'est la confirmation."""
+    embed, view = tableau_fixe(table)
+    await interaction.response.edit_message(embed=embed, view=view)
+
+
+async def annuler_saisie(interaction: discord.Interaction, table):
+    if not await est_suivi(interaction):
+        return
+    contenu = retirer_derniere(table, interaction.user.id, en_attente=True)
+    if not contenu:
+        return await interaction.response.send_message(
+            "❌ Rien à annuler. Si c'est déjà validé, demande à un gradé.",
+            ephemeral=True, delete_after=EFFACE_APRES)
+    await maj_message(interaction, table)
+    msg = await interaction.followup.send(f"↩️ Annulé : {contenu}", ephemeral=True, wait=True)
+    await msg.delete(delay=EFFACE_APRES)
+
+
+class SpeedoModal(discord.ui.Modal, title="🚐 Mon speedo"):
+    recoltes = discord.ui.TextInput(label="Quelles récoltes dedans ? (une par ligne)",
+                                    style=discord.TextStyle.paragraph,
+                                    placeholder="200 weed\n150 coke", max_length=200)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        recoltes = lire_recoltes(self.recoltes.value)
+        if not recoltes:
+            return await interaction.response.send_message(
+                "❌ Écris la quantité puis la récolte, une par ligne. Exemple :\n```\n200 weed\n150 coke\n```",
+                ephemeral=True, delete_after=15)
+        ajouter_speedo(interaction.user, recoltes)
+        await maj_message(interaction, "speedos")
+
+
+class VenteModal(discord.ui.Modal, title="💰 Ma vente"):
+    pochons = discord.ui.TextInput(label="Combien de pochons vendus ?", placeholder="ex : 50", max_length=6)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        txt = "".join(self.pochons.value.split())
+        if not txt.isdecimal() or int(txt) == 0:
+            return await interaction.response.send_message("❌ Mets juste un nombre (ex : 50).",
+                                                           ephemeral=True, delete_after=EFFACE_APRES)
+        ajouter_vente(interaction.user, int(txt))
+        await maj_message(interaction, "ventes_pochons")
+
+
+class SpeedoView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="J'ai fait un speedo", emoji="🚐", style=discord.ButtonStyle.success,
+                       custom_id="speedo:ajouter")
+    async def ajouter(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await est_suivi(interaction):
+            await interaction.response.send_modal(SpeedoModal())
+
+    @discord.ui.button(label="Annuler mon dernier", emoji="↩️", style=discord.ButtonStyle.secondary,
+                       custom_id="speedo:annuler")
+    async def annuler(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await annuler_saisie(interaction, "speedos")
+
+
+class VentesView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="J'ai vendu", emoji="💰", style=discord.ButtonStyle.success,
+                       custom_id="ventes:ajouter")
+    async def ajouter(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await est_suivi(interaction):
+            await interaction.response.send_modal(VenteModal())
+
+    @discord.ui.button(label="Annuler ma dernière", emoji="↩️", style=discord.ButtonStyle.secondary,
+                       custom_id="ventes:annuler")
+    async def annuler(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await annuler_saisie(interaction, "ventes_pochons")
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def setspeedo(ctx):
+    """Poste ici le tableau des speedos."""
+    await poster_fixe(ctx, "speedos")
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def setventes(ctx):
+    """Poste ici le classement des ventes de pochons."""
+    await poster_fixe(ctx, "ventes_pochons")
+
+
+@bot.command()
+@grade_only()
+async def speedos(ctx, semaines: int = 0):
+    """p!speedos -> cette semaine | p!speedos 1 -> la semaine dernière"""
+    await ctx.send(embed=build_speedos_embed(max(0, min(semaines, 52))))
+
+
+@bot.command()
+@grade_only()
+async def ventes(ctx, semaines: int = 0):
+    """p!ventes -> cette semaine | p!ventes 1 -> la semaine dernière"""
+    await ctx.send(embed=build_ventes_embed(max(0, min(semaines, 52))))
+
+
+@bot.command()
+@grade_only()
+async def retirerspeedo(ctx, member: discord.Member):
+    """p!retirerspeedo @membre -> enlève son dernier speedo"""
+    await retirer_par_grade(ctx, "speedos", member)
+
+
+@bot.command()
+@grade_only()
+async def retirervente(ctx, member: discord.Member):
+    """p!retirervente @membre -> enlève sa dernière vente"""
+    await retirer_par_grade(ctx, "ventes_pochons", member)
+
+
+async def retirer_par_grade(ctx, table, member):
+    contenu = retirer_derniere(table, member.id)
+    if not contenu:
+        return await ctx.send(f"❌ Rien à retirer pour **{member.display_name}**.")
+    await ctx.send(f"✅ Retiré à **{member.display_name}** : {contenu}")
+    await refresh_fixe(table)
 
 
 # ==================== WARNS ====================
@@ -1353,12 +1762,15 @@ async def absences(ctx, member: discord.Member, days: int = 30):
 async def aide(ctx):
     embed = discord.Embed(title=f"📜 Commandes du bot {NOM_SERVEUR}", color=discord.Color.blurple())
     embed.add_field(name="Configuration (admin)",
-                    value="`p!setpresence` · `p!setactivites` · `p!setvalideurs` · `p!setpanneau` · `p!setrole` · `p!setgrade` · `p!reset confirm`", inline=False)
+                    value="`p!setpresence` · `p!setactivites` · `p!setspeedo` · `p!setventes` · `p!setvalideurs` · `p!setpanneau` · `p!setrole` · `p!setgrade` · `p!reset confirm`", inline=False)
     embed.add_field(name="Présence (gradés)",
                     value="`p!stats` · `p!history [jours]` · `p!absences @membre [jours]`\n"
                           "`p!listusers` · `p!sync` · `p!forceupdate`", inline=False)
     embed.add_field(name="Récolte / Laboratoire (gradés)",
                     value="`p!activites` (cette semaine) · `p!activites 1` (semaine dernière)", inline=False)
+    embed.add_field(name="Speedos / Ventes (gradés)",
+                    value="`p!speedos` · `p!ventes` (ajoute `1` pour la semaine dernière)\n"
+                          "`p!retirerspeedo @membre` · `p!retirervente @membre` (enlève la dernière saisie)", inline=False)
     embed.add_field(name="Warns (gradés)",
                     value="**Clic droit sur le joueur → Applications → Warn** (le plus simple)\n"
                           "`/warn` · `/warns` · `/unwarn`\n"
@@ -1385,6 +1797,9 @@ async def on_command_error(ctx, error):
 
 
 # ==================== TÂCHES AUTOMATIQUES ====================
+_semaine_affichee = None
+
+
 @tasks.loop(minutes=5)
 async def tableau_du_jour():
     """Toutes les 5 min : si le tableau du jour (heure de Paris) n'existe pas encore, on le crée.
@@ -1397,6 +1812,15 @@ async def tableau_du_jour():
         await create_daily_activites_table()
     except Exception as e:
         print(f"Erreur tableau récolte/labo: {e!r}")
+    # Speedos / ventes : au démarrage, et le lundi quand les classements repartent à zéro
+    global _semaine_affichee
+    try:
+        if _semaine_affichee != debut_semaine():
+            for table in TABLES_SAISIE:
+                await refresh_fixe(table)
+            _semaine_affichee = debut_semaine()
+    except Exception as e:
+        print(f"Erreur tableaux speedos/ventes: {e!r}")
 
 
 @tasks.loop(minutes=10)
