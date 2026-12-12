@@ -45,6 +45,7 @@ class PresenceBot(commands.Bot):
         # Boutons permanents : ils marchent encore après un redémarrage Railway
         self.add_view(PresenceView())
         self.add_view(ActivitesView())
+        self.add_view(PanneauView())
         # Clic droit sur un joueur > Applications > Warn / Voir les warns
         self.tree.add_command(menu_warn)
         self.tree.add_command(menu_voir_warns)
@@ -467,35 +468,6 @@ class PresenceView(discord.ui.View):
         if day:
             await enregistrer(interaction, day, "absent")
 
-    @discord.ui.button(label="Rappel aux non-répondus", emoji="📢", style=discord.ButtonStyle.secondary,
-                       custom_id="presence:rappel", row=1)
-    async def rappel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not is_grade(interaction.user):
-            return await interaction.response.send_message("❌ Réservé aux gradés.", ephemeral=True, delete_after=EFFACE_APRES)
-        await interaction.response.defer(ephemeral=True)
-
-        day = today()
-        with db() as c:
-            c.execute("SELECT user_id FROM presences WHERE operation_date = %s", (day,))
-            repondu = {row[0] for row in c.fetchall()}
-        lien = interaction.message.jump_url
-        sent = 0
-        for uid, _n in get_members():
-            if uid in repondu:
-                continue
-            member = interaction.guild.get_member(uid)
-            if not member:
-                continue
-            try:
-                await member.send(f"⚠️ **Rappel présence - {NOM_SERVEUR}**\n"
-                                  f"Tu n'as pas encore dit si tu seras là à l'opération de ce soir **{HEURE_OP}**.\n"
-                                  f"Réponds ici : {lien}")
-                sent += 1
-            except discord.HTTPException:
-                pass
-        msg = await interaction.followup.send(f"✅ Rappel envoyé à **{sent}** membre(s).", ephemeral=True, wait=True)
-        await msg.delete(delay=EFFACE_APRES)
-
 
 # ==================== RÉCOLTE / LABORATOIRE ====================
 # Un tableau par jour : le joueur clique sur l'activité où il est présent (⏳), puis un valideur confirme (✅).
@@ -833,7 +805,7 @@ class ValiderView(discord.ui.View):
 
 
 class ActivitesView(discord.ui.View):
-    """Ligne 1 : boutons des joueurs. Ligne 2 : outils des valideurs."""
+    """Tableau public : seulement les boutons des joueurs."""
 
     def __init__(self):
         super().__init__(timeout=None)
@@ -864,6 +836,13 @@ class ActivitesView(discord.ui.View):
             await interaction.response.edit_message(embed=build_activites_embed(day), view=ActivitesView())
         return callback
 
+
+class PanneauView(discord.ui.View):
+    """Panneau du staff (gradés et valideurs), à poster dans un salon privé avec p!setpanneau."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
     @discord.ui.button(label="Valider", emoji="✅", style=discord.ButtonStyle.primary,
                        custom_id="activite_outil:valider", row=1)
     async def valider(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -892,6 +871,37 @@ class ActivitesView(discord.ui.View):
         await interaction.response.send_message(embed=build_semaine_embed(), ephemeral=True,
                                                 delete_after=FERME_APRES)
 
+    @discord.ui.button(label="Rappel opération", emoji="📢", style=discord.ButtonStyle.secondary,
+                       custom_id="presence:rappel", row=1)
+    async def rappel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_grade(interaction.user):
+            return await interaction.response.send_message("❌ Réservé aux gradés.", ephemeral=True, delete_after=EFFACE_APRES)
+        await interaction.response.defer(ephemeral=True)
+
+        day = today()
+        with db() as c:
+            c.execute("SELECT user_id FROM presences WHERE operation_date = %s", (day,))
+            repondu = {row[0] for row in c.fetchall()}
+        table = get_table(day)
+        lien = (f"https://discord.com/channels/{interaction.guild.id}/{table[0]}/{table[1]}" if table
+                else "dans le salon des présences")
+        sent = 0
+        for uid, _n in get_members():
+            if uid in repondu:
+                continue
+            member = interaction.guild.get_member(uid)
+            if not member:
+                continue
+            try:
+                await member.send(f"⚠️ **Rappel présence - {NOM_SERVEUR}**\n"
+                                  f"Tu n'as pas encore dit si tu seras là à l'opération de ce soir **{HEURE_OP}**.\n"
+                                  f"Réponds ici : {lien}")
+                sent += 1
+            except discord.HTTPException:
+                pass
+        msg = await interaction.followup.send(f"✅ Rappel envoyé à **{sent}** membre(s).", ephemeral=True, wait=True)
+        await msg.delete(delay=EFFACE_APRES)
+
 
 class ValideursSelect(discord.ui.MentionableSelect):
     """Choix des valideurs : des rôles ET/OU des personnes (avec recherche)."""
@@ -915,6 +925,22 @@ class ValideursSelect(discord.ui.MentionableSelect):
         if any(r.is_default() for r in roles):
             texte += "\n⚠️ Tu as choisi @everyone : **tout le monde** peut valider !"
         await interaction.response.send_message(texte, ephemeral=True)
+
+
+@bot.command()
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def setpanneau(ctx):
+    """Poste ici le panneau du staff (à faire dans un salon privé)."""
+    await ctx.send(embed=discord.Embed(
+        title="🛠️ Présences - Panneau du staff",
+        description=("**Récolte / Laboratoire** (valideurs)\n"
+                     "✅ **Valider** : confirmer ou refuser les présences\n"
+                     "✏️ **Corriger** : ajouter ou enlever quelqu'un\n"
+                     "📅 **Semaine** : total de chacun\n\n"
+                     f"**Opération de {HEURE_OP}** (gradés)\n"
+                     "📢 **Rappel opération** : message privé à ceux qui n'ont pas répondu"),
+        color=discord.Color.dark_gold()), view=PanneauView())
 
 
 @bot.command()
@@ -1327,7 +1353,7 @@ async def absences(ctx, member: discord.Member, days: int = 30):
 async def aide(ctx):
     embed = discord.Embed(title=f"📜 Commandes du bot {NOM_SERVEUR}", color=discord.Color.blurple())
     embed.add_field(name="Configuration (admin)",
-                    value="`p!setpresence` · `p!setactivites` · `p!setvalideurs` · `p!setrole` · `p!setgrade` · `p!reset confirm`", inline=False)
+                    value="`p!setpresence` · `p!setactivites` · `p!setvalideurs` · `p!setpanneau` · `p!setrole` · `p!setgrade` · `p!reset confirm`", inline=False)
     embed.add_field(name="Présence (gradés)",
                     value="`p!stats` · `p!history [jours]` · `p!absences @membre [jours]`\n"
                           "`p!listusers` · `p!sync` · `p!forceupdate`", inline=False)
@@ -1402,6 +1428,9 @@ async def on_ready():
         auto_sync.start()
     if not tableau_du_jour.is_running():
         tableau_du_jour.start()
+    # Met les boutons des tableaux du jour à jour après un changement de code
+    await refresh_tableau(today())
+    await refresh_activites(today())
 
 
 # ==================== DÉMARRAGE ====================
