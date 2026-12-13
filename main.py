@@ -793,9 +793,10 @@ class AttenteSelect(discord.ui.Select):
 class ValiderView(discord.ui.View):
     """Fenêtre privée d'un valideur : valider / refuser présences, speedos et ventes."""
 
-    def __init__(self, valideur):
+    def __init__(self, valideur, table=None):
         super().__init__(timeout=300)
         self.valideur = valideur
+        self.table = table   # "ventes_pochons" ou "speedos" : seulement ceux-là (None = tout)
         self.rebuild()
 
     def rebuild(self):
@@ -803,7 +804,8 @@ class ValiderView(discord.ui.View):
         noms = {uid: nom_propre(name) for uid, name in get_members()}
         admin = self.valideur.guild_permissions.administrator
         # On ne se valide pas soi-même (sauf admin)
-        self.rows = [r for r in get_attente() if admin or r[1] != self.valideur.id]
+        self.rows = [r for r in get_attente() if (admin or r[1] != self.valideur.id)
+                     and (self.table is None or r[2].startswith(f"{self.table}#"))]
         chunks = [self.rows[i:i + 25] for i in range(0, len(self.rows), 25)][:4]
         self.rows = [r for chunk in chunks for r in chunk]   # seulement ce qui est affiché
         self.listes = [AttenteSelect(chunk, noms, i, len(chunks)) for i, chunk in enumerate(chunks, 1)]
@@ -871,6 +873,14 @@ class ValiderView(discord.ui.View):
                     pass
 
 
+async def ouvrir_validation(interaction: discord.Interaction, table=None):
+    if not is_valideur(interaction.user):
+        return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True, delete_after=EFFACE_APRES)
+    view = ValiderView(interaction.user, table)
+    await interaction.response.send_message(view.texte(), view=view, ephemeral=True,
+                                            delete_after=FERME_APRES if view.rows else EFFACE_APRES)
+
+
 class ActivitesView(discord.ui.View):
     """Boutons des joueurs, et dessous ceux des valideurs (Valider gère aussi les speedos et les ventes)."""
 
@@ -906,11 +916,7 @@ class ActivitesView(discord.ui.View):
     @discord.ui.button(label="Valider", emoji="✅", style=discord.ButtonStyle.primary,
                        custom_id="activite_outil:valider", row=1)
     async def valider(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not is_valideur(interaction.user):
-            return await interaction.response.send_message("❌ Réservé aux valideurs.", ephemeral=True, delete_after=EFFACE_APRES)
-        view = ValiderView(interaction.user)
-        await interaction.response.send_message(view.texte(), view=view, ephemeral=True,
-                                                delete_after=FERME_APRES if view.rows else EFFACE_APRES)
+        await ouvrir_validation(interaction)
 
     @discord.ui.button(label="Corriger", emoji="✏️", style=discord.ButtonStyle.secondary,
                        custom_id="activite_outil:corriger", row=1)
@@ -990,7 +996,7 @@ async def activites(ctx, semaines: int = 0):
 
 # ==================== SPEEDOS / VENTES DE POCHONS ====================
 # Deux tableaux fixes (un seul message chacun, mis à jour à chaque clic), postés avec p!setspeedo et p!setventes.
-# Chaque saisie attend un valideur (bouton Valider du tableau récolte / labo) avant de compter dans les classements.
+# Chaque saisie attend un valideur (bouton Valider sous le tableau) avant de compter dans les classements.
 # Les classements repartent à zéro chaque lundi ; le total depuis le début reste affiché.
 
 DERNIERS_SPEEDOS = 8        # nombre de speedos détaillés dans le tableau
@@ -1291,6 +1297,11 @@ class SpeedoView(discord.ui.View):
     async def annuler(self, interaction: discord.Interaction, button: discord.ui.Button):
         await annuler_saisie(interaction, "speedos")
 
+    @discord.ui.button(label="Valider", emoji="✅", style=discord.ButtonStyle.primary,
+                       custom_id="speedo:valider", row=1)
+    async def valider(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await ouvrir_validation(interaction, "speedos")
+
 
 class VentesView(discord.ui.View):
     def __init__(self):
@@ -1306,6 +1317,11 @@ class VentesView(discord.ui.View):
                        custom_id="ventes:annuler")
     async def annuler(self, interaction: discord.Interaction, button: discord.ui.Button):
         await annuler_saisie(interaction, "ventes_pochons")
+
+    @discord.ui.button(label="Valider", emoji="✅", style=discord.ButtonStyle.primary,
+                       custom_id="ventes:valider", row=1)
+    async def valider(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await ouvrir_validation(interaction, "ventes_pochons")
 
 
 @bot.command()
