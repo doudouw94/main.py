@@ -303,6 +303,8 @@ async def sync_members():
     if changed:
         await refresh_tableau(today())
         await refresh_activites(today())
+        for table in TABLES_SAISIE:
+            await refresh_fixe(table)
 
 
 @bot.event
@@ -810,6 +812,9 @@ class ValiderView(discord.ui.View):
         self.rows = [r for r in get_attente() if (admin or r[1] != self.valideur.id)
                      and (r[2].startswith(f"{self.table}#") if self.table
                           else not r[2].startswith("ventes_pochons#"))]
+        for r in self.rows:
+            if r[1] not in noms and (ancien := self.valideur.guild.get_member(r[1])):
+                noms[r[1]] = f"{nom_propre(ancien.display_name)} (n'a plus le rôle)"
         chunks = [self.rows[i:i + 25] for i in range(0, len(self.rows), 25)][:4]
         self.rows = [r for chunk in chunks for r in chunk]   # seulement ce qui est affiché
         self.listes = [AttenteSelect(chunk, noms, i, len(chunks)) for i, chunk in enumerate(chunks, 1)]
@@ -1149,7 +1154,7 @@ def build_speedos_embed(semaines=0):
                      WHERE cree_a >= %s AND cree_a < %s ORDER BY cree_a DESC""",
                   (debut_semaine(semaines), debut_semaine(semaines - 1)))
         rows = [(uid, nom_affiche(uid, name, noms), json.loads(rec), quand, par is not None)
-                for uid, name, rec, quand, par in c.fetchall()]
+                for uid, name, rec, quand, par in c.fetchall() if uid in noms]
     valides = [r for r in rows if r[4]]
 
     par_membre, par_recolte = {}, {}
@@ -1186,13 +1191,13 @@ def build_ventes_embed(semaines=0):
                      WHERE COALESCE(valide_a, cree_a) >= %s AND COALESCE(valide_a, cree_a) < %s
                        AND valide_par IS NOT NULL GROUP BY user_id""",
                   (debut_semaine(semaines), debut_semaine(semaines - 1)))
-        semaine = [(int(n), nom_affiche(uid, name, noms), uid) for uid, name, n in c.fetchall()]
+        semaine = [(int(n), nom_affiche(uid, name, noms), uid) for uid, name, n in c.fetchall() if uid in noms]
         c.execute("SELECT user_id, SUM(pochons) FROM ventes_pochons WHERE valide_par IS NOT NULL GROUP BY user_id")
-        totaux = {uid: int(n) for uid, n in c.fetchall()}
+        totaux = {uid: int(n) for uid, n in c.fetchall() if uid in noms}
         # Toutes les semaines : quelqu'un qui n'a pas rendu l'argent reste affiché
         c.execute("""SELECT user_id, username, pochons, cree_a FROM ventes_pochons
                      WHERE valide_par IS NULL ORDER BY cree_a""")
-        attente = c.fetchall() if semaines == 0 else []
+        attente = [r for r in c.fetchall() if r[0] in noms] if semaines == 0 else []
     semaine.sort(key=lambda v: (-v[0], v[1].casefold()))
     lignes = [f"{rang(i)} **{nom}** a vendu **{nombre(n)}** pochon(s) · total {nombre(totaux[uid])}"
               for i, (n, nom, uid) in enumerate(semaine)]
@@ -1315,14 +1320,19 @@ class DonnerModal(discord.ui.Modal, title="💊 Drogue donnée"):
         await refresh_fixe("ventes_pochons")
 
 
-class DonnerSelect(discord.ui.UserSelect):
-    def __init__(self):
-        super().__init__(placeholder="À qui tu donnes ? (tape son pseudo)")
+class DonnerSelect(discord.ui.Select):
+    """Seulement les membres qui ont le rôle suivi (25 max par liste)."""
+
+    def __init__(self, chunk, index, total):
+        super().__init__(
+            placeholder="À qui tu donnes ?" if total == 1 else f"Membres - liste {index}/{total}",
+            options=[discord.SelectOption(label=(nom_propre(name) or str(uid))[:100], value=str(uid))
+                     for uid, name in chunk])
 
     async def callback(self, interaction: discord.Interaction):
-        member = self.values[0]
-        if member.id not in {uid for uid, _n in get_members()}:
-            return await interaction.response.send_message("❌ Cette personne ne fait pas partie des membres suivis.",
+        member = interaction.guild.get_member(int(self.values[0]))
+        if not member:
+            return await interaction.response.send_message("❌ Cette personne n'est plus sur le serveur.",
                                                            ephemeral=True, delete_after=EFFACE_APRES)
         await interaction.response.send_modal(DonnerModal(member))
 
@@ -1357,8 +1367,14 @@ class VentesView(discord.ui.View):
         if not is_valideur(interaction.user):
             return await interaction.response.send_message("❌ Réservé aux valideurs.",
                                                            ephemeral=True, delete_after=EFFACE_APRES)
+        users = get_members()
+        if not users:
+            return await interaction.response.send_message("❌ Aucun membre suivi : un admin doit taper `p!setrole`.",
+                                                           ephemeral=True, delete_after=EFFACE_APRES)
         view = discord.ui.View(timeout=FERME_APRES)
-        view.add_item(DonnerSelect())
+        chunks = [users[i:i + 25] for i in range(0, len(users), 25)][:5]   # limite Discord : 125 membres
+        for i, chunk in enumerate(chunks, 1):
+            view.add_item(DonnerSelect(chunk, i, len(chunks)))
         await interaction.response.send_message("À qui tu donnes de la drogue ?", view=view, ephemeral=True,
                                                 delete_after=FERME_APRES)
 
