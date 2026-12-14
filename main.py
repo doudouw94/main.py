@@ -174,6 +174,9 @@ def migrate_database():
         # valide_par vide = en attente de validation
         c.execute("ALTER TABLE speedos ADD COLUMN IF NOT EXISTS valide_par BIGINT")
         c.execute("ALTER TABLE ventes_pochons ADD COLUMN IF NOT EXISTS valide_par BIGINT")
+        # Ventes : qui a donné la drogue, et quand l'argent a été rendu
+        c.execute("ALTER TABLE ventes_pochons ADD COLUMN IF NOT EXISTS donne_par BIGINT")
+        c.execute("ALTER TABLE ventes_pochons ADD COLUMN IF NOT EXISTS valide_a TIMESTAMPTZ")
     print("✅ Base de données prête !")
 
 
@@ -782,7 +785,7 @@ class AttenteSelect(discord.ui.Select):
             options.append(discord.SelectOption(
                 label=(noms.get(uid) or str(uid))[:100], value=f"{day.isoformat()}|{uid}|{act}", emoji=emoji,
                 description=f"{day:%d/%m} à {quand.astimezone(TZ):%H:%M} - {texte}"[:100]))
-        super().__init__(placeholder="Choisis qui valider ou refuser..." if total == 1
+        super().__init__(placeholder="Choisis dans la liste..." if total == 1
                          else f"En attente - liste {index}/{total}",
                          options=options, min_values=0, max_values=len(options), row=index - 1)
 
@@ -796,7 +799,7 @@ class ValiderView(discord.ui.View):
     def __init__(self, valideur, table=None):
         super().__init__(timeout=300)
         self.valideur = valideur
-        self.table = table   # "ventes_pochons" ou "speedos" : seulement ceux-là (None = tout)
+        self.table = table   # "ventes_pochons" ou "speedos" : seulement ceux-là (None = tout sauf les ventes)
         self.rebuild()
 
     def rebuild(self):
@@ -805,7 +808,8 @@ class ValiderView(discord.ui.View):
         admin = self.valideur.guild_permissions.administrator
         # On ne se valide pas soi-même (sauf admin)
         self.rows = [r for r in get_attente() if (admin or r[1] != self.valideur.id)
-                     and (self.table is None or r[2].startswith(f"{self.table}#"))]
+                     and (r[2].startswith(f"{self.table}#") if self.table
+                          else not r[2].startswith("ventes_pochons#"))]
         chunks = [self.rows[i:i + 25] for i in range(0, len(self.rows), 25)][:4]
         self.rows = [r for chunk in chunks for r in chunk]   # seulement ce qui est affiché
         self.listes = [AttenteSelect(chunk, noms, i, len(chunks)) for i, chunk in enumerate(chunks, 1)]
@@ -813,15 +817,23 @@ class ValiderView(discord.ui.View):
             return
         for liste in self.listes:
             self.add_item(liste)
-        for label, emoji, style, action in (
-                ("Valider la sélection", "✅", discord.ButtonStyle.success, self.valider),
-                ("Refuser la sélection", "❌", discord.ButtonStyle.danger, self.refuser),
-                ("Tout valider", "⚡", discord.ButtonStyle.primary, self.tout_valider)):
+        if self.table == "ventes_pochons":   # pas de "tout valider" : trop risqué avec l'argent
+            boutons = (("Argent rendu", "💵", discord.ButtonStyle.success, self.valider),
+                       ("Supprimer (erreur)", "🗑️", discord.ButtonStyle.danger, self.refuser))
+        else:
+            boutons = (("Valider la sélection", "✅", discord.ButtonStyle.success, self.valider),
+                       ("Refuser la sélection", "❌", discord.ButtonStyle.danger, self.refuser),
+                       ("Tout valider", "⚡", discord.ButtonStyle.primary, self.tout_valider))
+        for label, emoji, style, action in boutons:
             btn = discord.ui.Button(label=label, emoji=emoji, style=style, row=4)
             btn.callback = action
             self.add_item(btn)
 
     def texte(self, intro=""):
+        if self.table == "ventes_pochons":
+            if not self.rows:
+                return f"{intro}✅ Personne ne doit d'argent."
+            return f"{intro}**{len(self.rows)} en attente de l'argent.** Choisis qui a rendu l'argent, puis clique sur **Argent rendu**."
         if not self.rows:
             return f"{intro}✅ Plus rien à valider."
         return f"{intro}**{len(self.rows)} en attente.** Choisis dans la liste, puis clique sur un bouton."
@@ -853,6 +865,8 @@ class ValiderView(discord.ui.View):
         faits = [ch for ch in choix if trancher_activite(*ch, ok, interaction.user.id)]
         self.rebuild()
         intro = f"{'✅' if ok else '❌'} {len(faits)} {'validé(s)' if ok else 'refusé(s)'}.\n"
+        if self.table == "ventes_pochons":
+            intro = f"💵 Argent rendu : {len(faits)} validé(s).\n" if ok else f"🗑️ {len(faits)} supprimé(s).\n"
         # Quand il n'y a plus rien à valider, la fenêtre se ferme toute seule
         await interaction.response.edit_message(content=self.texte(intro), view=self,
                                                 delete_after=None if self.rows else EFFACE_APRES)
@@ -860,7 +874,7 @@ class ValiderView(discord.ui.View):
             await refresh_activites(day)
         for table in {a.split("#")[0] for _d, _u, a in faits if "#" in a}:
             await refresh_fixe(table)
-        if ok:
+        if ok or self.table == "ventes_pochons":   # supprimer une erreur de saisie ne prévient pas le joueur
             return
         for day, uid, act in faits:
             member = interaction.guild.get_member(uid)
@@ -996,7 +1010,8 @@ async def activites(ctx, semaines: int = 0):
 
 # ==================== SPEEDOS / VENTES DE POCHONS ====================
 # Deux tableaux fixes (un seul message chacun, mis à jour à chaque clic), postés avec p!setspeedo et p!setventes.
-# Chaque saisie attend un valideur (bouton Valider sous le tableau) avant de compter dans les classements.
+# Speedos : le joueur déclare, un valideur confirme (bouton Valider sous le tableau).
+# Ventes : un valideur note la drogue donnée, puis confirme quand l'argent est rendu ; ça compte à ce moment-là.
 # Les classements repartent à zéro chaque lundi ; le total depuis le début reste affiché.
 
 DERNIERS_SPEEDOS = 8        # nombre de speedos détaillés dans le tableau
@@ -1072,10 +1087,11 @@ def ajouter_speedo(user, recoltes):
                   (user.id, user.display_name, json.dumps(recoltes, ensure_ascii=False), datetime.now(TZ)))
 
 
-def ajouter_vente(user, pochons):
+def donner_drogue(user, pochons, par):
     with db() as c:
-        c.execute("INSERT INTO ventes_pochons (user_id, username, pochons, cree_a) VALUES (%s, %s, %s, %s)",
-                  (user.id, user.display_name, pochons, datetime.now(TZ)))
+        c.execute("""INSERT INTO ventes_pochons (user_id, username, pochons, cree_a, donne_par)
+                     VALUES (%s, %s, %s, %s, %s)""",
+                  (user.id, user.display_name, pochons, datetime.now(TZ), par))
 
 
 def get_attente_saisies():
@@ -1087,7 +1103,7 @@ def get_attente_saisies():
                 for i, uid, rec, quand in c.fetchall()]
         c.execute("SELECT id, user_id, pochons, cree_a FROM ventes_pochons WHERE valide_par IS NULL")
         rows += [(quand.astimezone(TZ).date(), uid, f"ventes_pochons#{i}", quand, "💰",
-                  f"Vente : {nombre(n)} pochon(s)")
+                  f"{nombre(n)} pochon(s) donné(s)")
                  for i, uid, n, quand in c.fetchall()]
     return sorted(rows, key=lambda r: r[3])
 
@@ -1097,7 +1113,10 @@ def trancher_saisie(cle, ok, par):
     table, num = cle.split("#")
     assert table in TABLES_SAISIE
     with db() as c:
-        if ok:
+        if ok and table == "ventes_pochons":
+            c.execute("UPDATE ventes_pochons SET valide_par = %s, valide_a = %s WHERE id = %s AND valide_par IS NULL",
+                      (par, datetime.now(TZ), int(num)))
+        elif ok:
             c.execute(f"UPDATE {table} SET valide_par = %s WHERE id = %s AND valide_par IS NULL", (par, int(num)))
         else:
             c.execute(f"DELETE FROM {table} WHERE id = %s AND valide_par IS NULL", (int(num),))
@@ -1160,29 +1179,33 @@ def build_speedos_embed(semaines=0):
 
 
 def build_ventes_embed(semaines=0):
+    """Une vente compte la semaine où l'argent est rendu (les anciennes : le jour de la déclaration)."""
     noms = dict(get_members())
     with db() as c:
         c.execute("""SELECT user_id, MAX(username), SUM(pochons) FROM ventes_pochons
-                     WHERE cree_a >= %s AND cree_a < %s AND valide_par IS NOT NULL GROUP BY user_id""",
+                     WHERE COALESCE(valide_a, cree_a) >= %s AND COALESCE(valide_a, cree_a) < %s
+                       AND valide_par IS NOT NULL GROUP BY user_id""",
                   (debut_semaine(semaines), debut_semaine(semaines - 1)))
         semaine = [(int(n), nom_affiche(uid, name, noms), uid) for uid, name, n in c.fetchall()]
         c.execute("SELECT user_id, SUM(pochons) FROM ventes_pochons WHERE valide_par IS NOT NULL GROUP BY user_id")
         totaux = {uid: int(n) for uid, n in c.fetchall()}
+        # Toutes les semaines : quelqu'un qui n'a pas rendu l'argent reste affiché
         c.execute("""SELECT user_id, username, pochons, cree_a FROM ventes_pochons
-                     WHERE cree_a >= %s AND cree_a < %s AND valide_par IS NULL ORDER BY cree_a DESC""",
-                  (debut_semaine(semaines), debut_semaine(semaines - 1)))
-        attente = [f"⏳ {nom_affiche(uid, name, noms)} : {nombre(n)} pochon(s) ({quand.astimezone(TZ):%d/%m %H:%M})"
-                   for uid, name, n, quand in c.fetchall()]
+                     WHERE valide_par IS NULL ORDER BY cree_a""")
+        attente = c.fetchall() if semaines == 0 else []
     semaine.sort(key=lambda v: (-v[0], v[1].casefold()))
     lignes = [f"{rang(i)} **{nom}** a vendu **{nombre(n)}** pochon(s) · total {nombre(totaux[uid])}"
               for i, (n, nom, uid) in enumerate(semaine)]
     embed = discord.Embed(
         title=f"🏆 Classement des ventes - {titre_semaine(semaines)}",
-        description="Tu as vendu ? Clique sur **J'ai vendu** et mets le nombre de pochons.\n\n"
-                    + (couper(lignes, 3900) or "*Aucune vente validée pour l'instant*"),
+        description="La vente compte quand l'argent est rendu au responsable.\n\n"
+                    + (couper(lignes, 3900) or "*Aucune vente pour l'instant*"),
         color=discord.Color.gold())
     if attente:
-        embed.add_field(name=f"⏳ En attente de validation ({len(attente)})", value=couper(attente, 1024), inline=False)
+        embed.add_field(
+            name=f"⏳ Doivent rendre l'argent ({nombre(sum(a[2] for a in attente))} pochons)", inline=False,
+            value=couper([f"⏳ {nom_affiche(uid, name, noms)} : **{nombre(n)}** pochon(s), "
+                          f"donné le {quand.astimezone(TZ):%d/%m à %H:%M}" for uid, name, n, quand in attente], 1024))
     embed.set_footer(text=f"Semaine : {nombre(sum(v[0] for v in semaine))} pochons • "
                           f"Depuis le début : {nombre(sum(totaux.values()))} • MAJ {datetime.now(TZ):%H:%M}")
     return embed
@@ -1270,16 +1293,38 @@ class SpeedoModal(discord.ui.Modal, title="🚐 Mon speedo"):
         await maj_message(interaction, "speedos")
 
 
-class VenteModal(discord.ui.Modal, title="💰 Ma vente"):
-    pochons = discord.ui.TextInput(label="Combien de pochons vendus ?", placeholder="ex : 50", max_length=6)
+class DonnerModal(discord.ui.Modal, title="💊 Drogue donnée"):
+    pochons = discord.ui.TextInput(label="Combien de pochons donnés ?", placeholder="ex : 50", max_length=6)
+
+    def __init__(self, member):
+        super().__init__()
+        self.member = member
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not is_valideur(interaction.user):
+            return await interaction.response.send_message("❌ Réservé aux valideurs.",
+                                                           ephemeral=True, delete_after=EFFACE_APRES)
         txt = "".join(self.pochons.value.split())
         if not txt.isdecimal() or int(txt) == 0:
             return await interaction.response.send_message("❌ Mets juste un nombre (ex : 50).",
                                                            ephemeral=True, delete_after=EFFACE_APRES)
-        ajouter_vente(interaction.user, int(txt))
-        await maj_message(interaction, "ventes_pochons")
+        donner_drogue(self.member, int(txt), interaction.user.id)
+        await interaction.response.edit_message(
+            content=f"✅ **{nombre(int(txt))}** pochon(s) donné(s) à {self.member.mention}.",
+            view=None, delete_after=EFFACE_APRES)
+        await refresh_fixe("ventes_pochons")
+
+
+class DonnerSelect(discord.ui.UserSelect):
+    def __init__(self):
+        super().__init__(placeholder="À qui tu donnes ? (tape son pseudo)")
+
+    async def callback(self, interaction: discord.Interaction):
+        member = self.values[0]
+        if member.id not in {uid for uid, _n in get_members()}:
+            return await interaction.response.send_message("❌ Cette personne ne fait pas partie des membres suivis.",
+                                                           ephemeral=True, delete_after=EFFACE_APRES)
+        await interaction.response.send_modal(DonnerModal(member))
 
 
 class SpeedoView(discord.ui.View):
@@ -1307,19 +1352,17 @@ class VentesView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="J'ai vendu", emoji="💰", style=discord.ButtonStyle.success,
-                       custom_id="ventes:ajouter")
-    async def ajouter(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if await est_suivi(interaction):
-            await interaction.response.send_modal(VenteModal())
+    @discord.ui.button(label="Donner", emoji="💊", style=discord.ButtonStyle.primary, custom_id="ventes:donner")
+    async def donner(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_valideur(interaction.user):
+            return await interaction.response.send_message("❌ Réservé aux valideurs.",
+                                                           ephemeral=True, delete_after=EFFACE_APRES)
+        view = discord.ui.View(timeout=FERME_APRES)
+        view.add_item(DonnerSelect())
+        await interaction.response.send_message("À qui tu donnes de la drogue ?", view=view, ephemeral=True,
+                                                delete_after=FERME_APRES)
 
-    @discord.ui.button(label="Annuler ma dernière", emoji="↩️", style=discord.ButtonStyle.secondary,
-                       custom_id="ventes:annuler")
-    async def annuler(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await annuler_saisie(interaction, "ventes_pochons")
-
-    @discord.ui.button(label="Valider", emoji="✅", style=discord.ButtonStyle.primary,
-                       custom_id="ventes:valider", row=1)
+    @discord.ui.button(label="Argent rendu", emoji="💵", style=discord.ButtonStyle.success, custom_id="ventes:valider")
     async def valider(self, interaction: discord.Interaction, button: discord.ui.Button):
         await ouvrir_validation(interaction, "ventes_pochons")
 
